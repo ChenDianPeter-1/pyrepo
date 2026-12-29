@@ -12,7 +12,7 @@ from shutil import rmtree
 import sys
 from typing import Any
 import click
-from configupdater import ConfigUpdater
+from configupdater import ConfigUpdater, Section
 from in_place import InPlace
 from packaging.specifiers import SpecifierSet
 from . import git
@@ -186,28 +186,100 @@ class Project:
                 fp.write(line)  # noqa: B038
             mypy_cfg = templater.get_template_block("pyproject.toml.j2", "mypy")
             print(mypy_cfg, end="", file=fp)
-        if self.details.has_tests:
+        toxpath = self.directory / "tox.ini"
+        if not toxpath.exists():
+            log.info("Creating tox.ini ...")
+            self.details.has_typing = True
+            self.get_template_writer().write("tox.ini")
+        else:
             log.info("Updating tox.ini ...")
             toxfile = ConfigUpdater()
-            toxfile.read(str(self.directory / "tox.ini"), encoding="utf-8")
-            try:
-                envlist = toxfile["tox"]["envlist"].value
-            except KeyError:
+            toxfile.read(str(toxpath), encoding="utf-8")
+            first_sect = next(toxfile.iter_sections(), None)
+            tox_was_missing = "tox" not in toxfile
+            if not tox_was_missing:
+                try:
+                    envlist = toxfile["tox"]["envlist"].value
+                except KeyError:
+                    if self.details.has_tests:
+                        raise RuntimeError("Could not find [tox]envlist in tox.ini")
+                    if opts := toxfile["tox"].options():
+                        toxfile["tox"][opts[0]].add_before.option(
+                            "envlist", "lint,typing"
+                        )
+                    else:
+                        toxfile["tox"]["envlist"] = "lint,typing"
+                else:
+                    assert envlist is not None
+                    toxfile["tox"]["envlist"].value = add_typing_env(
+                        envlist, ensure_lint=not self.details.has_tests
+                    )
+            elif self.details.has_tests:
                 raise RuntimeError("Could not find [tox]envlist in tox.ini")
             else:
-                assert envlist is not None
-                toxfile["tox"]["envlist"].value = add_typing_env(envlist)
-            testenv_typing = ConfigUpdater()
-            testenv_typing.read_string(
-                templater.get_template_block(
-                    "tox.ini.j2",
-                    "testenv_typing",
-                    variables={"has_tests": self.details.has_tests},
+                tox_cfg = ConfigUpdater()
+                tox_cfg.read_string(
+                    templater.get_template_block(
+                        "tox.ini.j2",
+                        "tox",
+                        variables={"has_typing": True, "has_tests": False},
+                    )
                 )
-            )
-            toxfile["pytest"].add_before.section(
-                testenv_typing["testenv:typing"].detach()
-            ).space()
+                if first_sect is not None:
+                    first_sect.add_before.section(tox_cfg["tox"].detach()).space()
+                else:
+                    toxfile.add_section(tox_cfg["tox"].detach())
+            if not self.details.has_tests and "testenv:lint" not in toxfile:
+                testenv_lint = ConfigUpdater()
+                testenv_lint.read_string(
+                    templater.get_template_block(
+                        "tox.ini.j2",
+                        "testenv_lint",
+                        variables={
+                            "is_flat_module": self.details.is_flat_module,
+                            "import_name": self.details.import_name,
+                            "has_tests": False,
+                        },
+                    )
+                )
+                if tox_was_missing and first_sect is not None:
+                    first_sect.add_before.section(
+                        testenv_lint["testenv:lint"].detach()
+                    ).space()
+                else:
+                    _add_section_after(
+                        toxfile["tox"], testenv_lint["testenv:lint"].detach()
+                    )
+            if "testenv:typing" not in toxfile:
+                testenv_typing = ConfigUpdater()
+                testenv_typing.read_string(
+                    templater.get_template_block(
+                        "tox.ini.j2",
+                        "testenv_typing",
+                        variables={
+                            "is_flat_module": self.details.is_flat_module,
+                            "import_name": self.details.import_name,
+                            "has_tests": self.details.has_tests,
+                        },
+                    )
+                )
+                if "pytest" in toxfile:
+                    toxfile["pytest"].add_before.section(
+                        testenv_typing["testenv:typing"].detach()
+                    ).space()
+                elif "flake8" in toxfile:
+                    toxfile["flake8"].add_before.section(
+                        testenv_typing["testenv:typing"].detach()
+                    ).space()
+                elif "testenv:lint" in toxfile:
+                    _add_section_after(
+                        toxfile["testenv:lint"],
+                        testenv_typing["testenv:typing"].detach(),
+                    )
+                else:
+                    _add_section_after(
+                        toxfile["tox"], testenv_typing["testenv:typing"].detach()
+                    )
             toxfile.update_file()
         if self.details.has_ci:
             self.add_ci_testenv("typing", str(self.details.python_versions[0]))
@@ -435,9 +507,23 @@ class Project:
                 log.warning("Changlog is absent/empty; not updating")
 
 
-def add_typing_env(envlist: str) -> str:
-    envs = envlist.strip().split(",")
-    envs.insert(envs[:1] == ["lint"], "typing")
+def _add_section_after(anchor: Section, section: Section) -> None:
+    if str(anchor).replace("\r\n", "\n").endswith("\n\n"):
+        anchor.add_after.section(section).space()
+    else:
+        anchor.add_after.space().section(section)
+
+
+def add_typing_env(envlist: str, ensure_lint: bool = False) -> str:
+    envs = [e.strip() for e in envlist.split(",") if e.strip()]
+    if ensure_lint and "lint" not in envs:
+        envs.insert(0, "lint")
+    if "typing" not in envs:
+        if ensure_lint:
+            idx = envs.index("lint") + 1
+        else:
+            idx = int(envs[:1] == ["lint"])
+        envs.insert(idx, "typing")
     return ",".join(envs)
 
 
